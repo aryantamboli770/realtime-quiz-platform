@@ -1,4 +1,4 @@
-"""Concurrency tests for atomic single-answer enforcement and simultaneous submissions."""
+"""Concurrency tests for atomic single-answer enforcement, 20-player rush, and multi-room isolation."""
 
 import asyncio
 import json
@@ -8,7 +8,7 @@ import websockets
 from tests.conftest import TEST_ORIGIN, sample_quiz
 
 
-async def _recv_until_type(ws, expected_type: str, timeout: float = 5.0) -> dict:
+async def _recv_until_type(ws, expected_type: str, timeout: float = 8.0) -> dict:
     while True:
         raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
         msg = json.loads(raw)
@@ -33,16 +33,15 @@ async def test_20_concurrent_submissions_from_same_player_accepts_exactly_one(
         websockets.connect(ws_url, origin=TEST_ORIGIN) as ws2,
     ):
         await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
-        await _recv_until_type(host_ws, "lobby_update")
+        await _recv_until_type(host_ws, "state_sync")
         await ws1.send(json.dumps({"type": "auth", "token": p1["player_token"]}))
-        await _recv_until_type(ws1, "lobby_update")
+        await _recv_until_type(ws1, "state_sync")
         await ws2.send(json.dumps({"type": "auth", "token": p2["player_token"]}))
-        await _recv_until_type(ws2, "lobby_update")
+        await _recv_until_type(ws2, "state_sync")
 
         await host_ws.send(json.dumps({"type": "start_game"}))
         await _recv_until_type(ws1, "question")
 
-        # Fire 20 concurrent submit_answer requests via RoomService directly + WS
         room_service = live_server["app"].state.room_service
         tasks = [
             room_service.submit_answer(code, p1["player_id"], 0, 1)
@@ -56,7 +55,6 @@ async def test_20_concurrent_submissions_from_same_player_accepts_exactly_one(
         assert len(failures) == 19
         assert all(getattr(f, "code", None) == "ALREADY_ANSWERED" for f in failures)
 
-        # Clean close
         await host_ws.send(json.dumps({"type": "close_question"}))
         qc = await _recv_until_type(host_ws, "question_closed")
         lb = await _recv_until_type(host_ws, "leaderboard")
@@ -67,9 +65,7 @@ async def test_20_concurrent_submissions_from_same_player_accepts_exactly_one(
         assert 500 <= spammer_lb["score"] <= 1000
 
 
-async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted_points(
-    live_server: dict,
-) -> None:
+async def _run_simultaneous_players_game(live_server: dict, num_players: int) -> None:
     http = live_server["http"]
     ws_base = live_server["ws_base_url"]
     quiz = sample_quiz(num_questions=2, time_limit_sec=20)
@@ -78,13 +74,13 @@ async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted
     ws_url = f"{ws_base}/ws/rooms/{code}"
 
     players = []
-    for idx in range(6):
+    for idx in range(num_players):
         p = (await http.post(f"/api/rooms/{code}/join", json={"nickname": f"Player{idx}"})).json()
         players.append(p)
 
     async with websockets.connect(ws_url, origin=TEST_ORIGIN) as host_ws:
         await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
-        await _recv_until_type(host_ws, "lobby_update")
+        await _recv_until_type(host_ws, "state_sync")
 
         player_sockets = []
         try:
@@ -93,11 +89,10 @@ async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted
                 player_sockets.append(ws)
                 await ws.send(json.dumps({"type": "auth", "token": p["player_token"]}))
                 assert json.loads(await ws.recv())["type"] == "auth_ok"
-                await _recv_until_type(ws, "lobby_update")
+                await _recv_until_type(ws, "state_sync")
 
             expected_totals = {p["player_id"]: 0 for p in players}
 
-            # Run both questions with all 6 players answering simultaneously
             for q_idx in range(2):
                 if q_idx == 0:
                     await host_ws.send(json.dumps({"type": "start_game"}))
@@ -105,9 +100,10 @@ async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted
                     await host_ws.send(json.dumps({"type": "next_question"}))
 
                 await _recv_until_type(host_ws, "question")
-                await asyncio.gather(*(_recv_until_type(ws, "question") for ws in player_sockets))
+                await asyncio.gather(
+                    *(_recv_until_type(ws, "question") for ws in player_sockets)
+                )
 
-                # All 6 answer at the exact same moment (first 4 correct, last 2 wrong)
                 async def _send_and_ack(ws, opt_idx: int) -> dict:
                     await ws.send(
                         json.dumps(
@@ -122,7 +118,7 @@ async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted
 
                 acks = await asyncio.gather(
                     *(
-                        _send_and_ack(ws, 1 if idx < 4 else 0)
+                        _send_and_ack(ws, 1 if idx % 3 != 0 else 0)
                         for idx, ws in enumerate(player_sockets)
                     )
                 )
@@ -139,3 +135,86 @@ async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted
                     assert entry["score"] == expected_totals[entry["player_id"]]
         finally:
             await asyncio.gather(*(ws.close() for ws in player_sockets), return_exceptions=True)
+
+
+async def test_6_players_simultaneous_answers_leaderboard_equals_sum_of_accepted_points(
+    live_server: dict,
+) -> None:
+    await _run_simultaneous_players_game(live_server, num_players=6)
+
+
+async def test_20_players_simultaneous_answers_leaderboard_equals_sum_of_accepted_points(
+    live_server: dict,
+) -> None:
+    await _run_simultaneous_players_game(live_server, num_players=20)
+
+
+async def test_5_concurrent_rooms_run_without_cross_talk(live_server: dict) -> None:
+    http = live_server["http"]
+    ws_base = live_server["ws_base_url"]
+
+    async def _play_isolated_room(room_idx: int) -> None:
+        # Give each room distinct question text & correct option index to detect any cross-talk
+        quiz = {
+            "title": f"Room {room_idx}",
+            "questions": [
+                {
+                    "text": f"Room-{room_idx}-Unique-Question",
+                    "options": ["Opt0", "Opt1", "Opt2", "Opt3"],
+                    "correct_index": room_idx % 4,
+                    "time_limit_sec": 20,
+                }
+            ],
+        }
+        room = (await http.post("/api/rooms", json=quiz)).json()
+        code = room["code"]
+        ws_url = f"{ws_base}/ws/rooms/{code}"
+        p1 = (
+            await http.post(f"/api/rooms/{code}/join", json={"nickname": f"R{room_idx}P1"})
+        ).json()
+        p2 = (
+            await http.post(f"/api/rooms/{code}/join", json={"nickname": f"R{room_idx}P2"})
+        ).json()
+
+        async with (
+            websockets.connect(ws_url, origin=TEST_ORIGIN) as host_ws,
+            websockets.connect(ws_url, origin=TEST_ORIGIN) as ws1,
+            websockets.connect(ws_url, origin=TEST_ORIGIN) as ws2,
+        ):
+            await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
+            await _recv_until_type(host_ws, "state_sync")
+            await ws1.send(json.dumps({"type": "auth", "token": p1["player_token"]}))
+            await _recv_until_type(ws1, "state_sync")
+            await ws2.send(json.dumps({"type": "auth", "token": p2["player_token"]}))
+            await _recv_until_type(ws2, "state_sync")
+
+            await host_ws.send(json.dumps({"type": "start_game"}))
+            q = await _recv_until_type(ws1, "question")
+            assert q["text"] == f"Room-{room_idx}-Unique-Question"
+            await _recv_until_type(ws2, "question")
+
+            await ws1.send(
+                json.dumps(
+                    {
+                        "type": "submit_answer",
+                        "question_index": 0,
+                        "option_index": room_idx % 4,
+                    }
+                )
+            )
+            await ws2.send(
+                json.dumps(
+                    {
+                        "type": "submit_answer",
+                        "question_index": 0,
+                        "option_index": (room_idx + 1) % 4,
+                    }
+                )
+            )
+            qc = await _recv_until_type(host_ws, "question_closed")
+            assert qc["correct_index"] == room_idx % 4
+            lb = await _recv_until_type(host_ws, "leaderboard")
+            nicknames = {e["nickname"] for e in lb["entries"]}
+            assert nicknames == {f"R{room_idx}P1", f"R{room_idx}P2"}
+
+    await asyncio.gather(*(_play_isolated_room(i) for i in range(5)))

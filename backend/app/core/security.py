@@ -1,9 +1,11 @@
-"""Cryptographic helpers, nickname normalization, and WebSocket Origin validation."""
+"""Cryptographic helpers, nickname normalization, IP extraction, and Origin validation."""
 
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import unicodedata
+from typing import Mapping
 
 from app.core.errors import AppError
 
@@ -51,6 +53,70 @@ def hash_token(raw_token: str, secret: str) -> str:
         raw_token.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+def derive_ip_hash_key(token_secret: str, explicit_ip_secret: str | None) -> bytes:
+    """Return a domain-separated HMAC key for hashing client IP addresses."""
+    if explicit_ip_secret:
+        return hmac.new(
+            explicit_ip_secret.encode("utf-8"),
+            b"quiz-platform:ip-hash:v1",
+            hashlib.sha256,
+        ).digest()
+    return hmac.new(
+        token_secret.encode("utf-8"),
+        b"quiz-platform:ip-hash:v1",
+        hashlib.sha256,
+    ).digest()
+
+
+def hash_ip(client_ip: str, ip_hash_key: bytes) -> str:
+    """Compute domain-separated keyed HMAC-SHA256 digest of a client IP."""
+    return hmac.new(
+        ip_hash_key,
+        client_ip.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def extract_client_ip(
+    headers: Mapping[str, str],
+    peer_host: str | None,
+    trust_proxy_headers: bool,
+    trusted_proxy_cidrs: list[str],
+) -> str:
+    """Resolve client IP without trusting spoofable X-Forwarded-For headers.
+
+    Forwarded headers are honoured ONLY when trust_proxy_headers=True AND the
+    immediate TCP peer IP falls inside trusted_proxy_cidrs. Walks X-Forwarded-For
+    from right to left, returning the first hop outside trusted_proxy_cidrs.
+    """
+    peer = (peer_host or "").strip() or "unknown"
+    if not trust_proxy_headers:
+        return peer
+
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+
+    trusted_nets = [ipaddress.ip_network(cidr, strict=False) for cidr in trusted_proxy_cidrs]
+    if not any(peer_addr in net for net in trusted_nets):
+        return peer
+
+    xff = headers.get("x-forwarded-for", "")
+    if not xff:
+        return peer
+
+    hops = [part.strip() for part in xff.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            hop_addr = ipaddress.ip_address(hop)
+        except ValueError:
+            continue
+        if not any(hop_addr in net for net in trusted_nets):
+            return str(hop_addr)
+    return peer
 
 
 def normalize_nickname(raw_nickname: str) -> tuple[str, str]:

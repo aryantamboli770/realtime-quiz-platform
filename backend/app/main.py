@@ -29,12 +29,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         room_service = RoomService(valkey=valkey, settings=resolved_settings)
         coordinator = GameCoordinator(
             room_service=room_service,
-            send_timeout_seconds=resolved_settings.WS_SEND_TIMEOUT_SECONDS,
+            settings=resolved_settings,
         )
         app.state.settings = resolved_settings
         app.state.valkey = valkey
         app.state.room_service = room_service
         app.state.coordinator = coordinator
+        await coordinator.startup()
         try:
             yield
         finally:
@@ -43,7 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Real-Time Multiplayer Quiz Platform",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
 

@@ -35,6 +35,7 @@ async def test_full_3_player_game_hidden_answer_client_score_ignored_and_transit
         await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
         assert json.loads(await host_ws.recv())["type"] == "auth_ok"
         assert json.loads(await host_ws.recv())["type"] == "lobby_update"
+        assert json.loads(await host_ws.recv())["type"] == "state_sync"
 
         await host_ws.send(json.dumps({"type": "start_game"}))
         err = json.loads(await host_ws.recv())
@@ -60,6 +61,11 @@ async def test_full_3_player_game_hidden_answer_client_score_ignored_and_transit
                 await ws.send(json.dumps({"type": "auth", "token": p["player_token"]}))
                 assert json.loads(await ws.recv())["type"] == "auth_ok"
                 assert json.loads(await ws.recv())["type"] == "lobby_update"
+                assert json.loads(await ws.recv())["type"] == "state_sync"
+
+            # Drain presence/lobby broadcasts sent to host when players connected
+            for _ in range(3):
+                await _recv_until_type(host_ws, "lobby_update")
 
             # Invalid transition in LOBBY: next_question / close_question
             await host_ws.send(json.dumps({"type": "next_question"}))
@@ -181,10 +187,13 @@ async def test_timeout_close_and_simultaneous_close_cas_broadcasts_once(
         await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
         assert json.loads(await host_ws.recv())["type"] == "auth_ok"
         assert json.loads(await host_ws.recv())["type"] == "lobby_update"
+        assert json.loads(await host_ws.recv())["type"] == "state_sync"
 
         await p1_ws.send(json.dumps({"type": "auth", "token": p1["player_token"]}))
         assert json.loads(await p1_ws.recv())["type"] == "auth_ok"
         assert json.loads(await p1_ws.recv())["type"] == "lobby_update"
+        assert json.loads(await p1_ws.recv())["type"] == "state_sync"
+        await _recv_until_type(host_ws, "lobby_update")
 
         await host_ws.send(json.dumps({"type": "start_game"}))
         assert json.loads(await host_ws.recv())["type"] == "question"

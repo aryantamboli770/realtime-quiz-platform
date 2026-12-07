@@ -127,6 +127,7 @@ async def test_player_cannot_run_host_actions_and_malformed_messages_handled(
             await player_ws.send(json.dumps({"type": "auth", "token": player["player_token"]}))
             assert json.loads(await player_ws.recv())["type"] == "auth_ok"
             assert json.loads(await player_ws.recv())["type"] == "lobby_update"
+            assert json.loads(await player_ws.recv())["type"] == "state_sync"
 
             # Player attempting host actions -> FORBIDDEN
             for host_action in ("start_game", "next_question", "close_question", "end_game"):
@@ -174,7 +175,7 @@ async def test_player_cannot_run_host_actions_and_malformed_messages_handled(
 
 
 async def test_slow_client_does_not_block_other_clients(server_factory) -> None:
-    async with server_factory(WS_SEND_TIMEOUT_SECONDS=0.1) as ctx:
+    async with server_factory(WS_SEND_TIMEOUT_SECONDS=0.25) as ctx:
         http = ctx["http"]
         ws_base = ctx["ws_base_url"]
         room, player = await _create_room_with_player(http)
@@ -186,14 +187,19 @@ async def test_slow_client_does_not_block_other_clients(server_factory) -> None:
             await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
             assert json.loads(await host_ws.recv())["type"] == "auth_ok"
             assert json.loads(await host_ws.recv())["type"] == "lobby_update"
+            assert json.loads(await host_ws.recv())["type"] == "state_sync"
 
-            # Inject a stuck client whose send_text hangs longer than WS_SEND_TIMEOUT_SECONDS
+            send_started = asyncio.Event()
+            closed_event = asyncio.Event()
+
+            # Inject a stuck client whose send_text hangs until cancelled by send timeout
             class StuckWebSocket:
                 async def send_text(self, _payload: str) -> None:
-                    await asyncio.sleep(5.0)
+                    send_started.set()
+                    await asyncio.Future()
 
                 async def close(self, code: int = 1000) -> None:
-                    return None
+                    closed_event.set()
 
             from app.services.game_coordinator import ConnectedClient, SlidingWindowRateLimiter
             from app.services.room_service import AuthenticatedPrincipal
@@ -208,13 +214,15 @@ async def test_slow_client_does_not_block_other_clients(server_factory) -> None:
                 ),
                 rate_limiter=SlidingWindowRateLimiter(10, 5.0),
             )
-            coordinator.register_connection(stuck_client)
+            await coordinator.register_connection(stuck_client)
 
             await host_ws.send(json.dumps({"type": "start_game"}))
-            # Healthy host receives question immediately (< 0.08s), before stuck client's 0.1s timeout
-            q_msg = await asyncio.wait_for(host_ws.recv(), timeout=0.08)
+            # Verify stuck client entered send_text and host received question WHILE stuck client was still blocked
+            await asyncio.wait_for(send_started.wait(), timeout=2.0)
+            q_msg = await asyncio.wait_for(host_ws.recv(), timeout=2.0)
             assert json.loads(q_msg)["type"] == "question"
+            assert not closed_event.is_set()
 
-            # After the per-socket send timeout elapses, the stuck client is dropped
-            await asyncio.sleep(0.15)
+            # Once send timeout elapses, stuck client is closed and dropped from registry
+            await asyncio.wait_for(closed_event.wait(), timeout=2.0)
             assert stuck_client not in coordinator._rooms.get(room["code"], set())

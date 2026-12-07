@@ -1,4 +1,4 @@
-"""In-process WebSocket room coordinator (Step 1: single-worker architecture)."""
+"""In-process WebSocket room coordinator with reconnection, recovery, and cleanup."""
 
 import asyncio
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ from typing import Literal
 
 from fastapi import WebSocket
 
+from app.core.config import Settings
 from app.core.errors import AppError
 from app.models.room import RoomState
 from app.models.ws_messages import (
@@ -17,6 +18,7 @@ from app.models.ws_messages import (
     GameFinishedMessage,
     LeaderboardMessage,
     LobbyUpdateMessage,
+    PresenceUpdateMessage,
     QuestionClosedMessage,
 )
 from app.services.room_service import AuthenticatedPrincipal, OpenedQuestion, RoomService
@@ -50,37 +52,160 @@ class ConnectedClient:
     principal: AuthenticatedPrincipal
     rate_limiter: SlidingWindowRateLimiter
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    rate_limit_violations: int = 0
+
+
+def _identity_key(principal: AuthenticatedPrincipal) -> tuple[str, str, str | None]:
+    return (principal.room_code, principal.role, principal.player_id)
 
 
 class GameCoordinator:
-    """Coordinates live WebSocket rooms, broadcasts, and question deadline timers.
+    """Coordinates live WebSocket rooms, reconnects, recovery, cleanup, and timers.
 
-    Step 1 supports a single Uvicorn worker because active WebSocket registries and
+    Runs on a single Uvicorn worker because active WebSocket registries and
     deadline timers reside in process memory.
     """
 
-    def __init__(self, room_service: RoomService, send_timeout_seconds: float) -> None:
+    def __init__(self, room_service: RoomService, settings: Settings) -> None:
         self.room_service = room_service
-        self.send_timeout_seconds = send_timeout_seconds
+        self.settings = settings
+        self.send_timeout_seconds = settings.WS_SEND_TIMEOUT_SECONDS
         self._rooms: dict[str, set[ConnectedClient]] = {}
+        self._by_identity: dict[tuple[str, str, str | None], ConnectedClient] = {}
+        self._ip_socket_counts: dict[str, int] = {}
         self._timers: dict[str, asyncio.Task[None]] = {}
-        self._lock = asyncio.Lock()
+        self._host_grace_timers: dict[str, asyncio.Task[None]] = {}
+        self._lobby_player_timers: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._state_lock = asyncio.Lock()
 
-    def register_connection(self, client: ConnectedClient) -> None:
+    def try_acquire_ip_slot(self, ip_hash: str) -> bool:
+        """Increment per-IP active socket count if below MAX_SOCKETS_PER_IP."""
+        current = self._ip_socket_counts.get(ip_hash, 0)
+        if current >= self.settings.MAX_SOCKETS_PER_IP:
+            return False
+        self._ip_socket_counts[ip_hash] = current + 1
+        return True
+
+    def release_ip_slot(self, ip_hash: str) -> None:
+        """Decrement per-IP active socket count cleanly."""
+        current = self._ip_socket_counts.get(ip_hash, 0)
+        if current <= 1:
+            self._ip_socket_counts.pop(ip_hash, None)
+        else:
+            self._ip_socket_counts[ip_hash] = current - 1
+
+    async def startup(self) -> None:
+        """Recover open rooms from Valkey on startup and launch cleanup loop."""
+        recovered = await self.room_service.scan_rooms_for_recovery()
+        for room in recovered:
+            if room.status == RoomState.QUESTION_OPEN:
+                if room.now_ms >= room.deadline_ms:
+                    await self.close_question(
+                        room.code, expected_q_idx=room.current_question, reason="timeout"
+                    )
+                else:
+                    self._schedule_timer(
+                        room.code, room.current_question, room.now_ms, room.deadline_ms
+                    )
+            self._schedule_host_grace_timer(room.code)
+
+        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+
+    async def register_connection(
+        self, client: ConnectedClient
+    ) -> tuple[RoomState, ConnectedClient | None]:
+        """Register an authenticated WS connection, replacing any duplicate session."""
         code = client.principal.room_code
-        self._rooms.setdefault(code, set()).add(client)
+        ident = _identity_key(client.principal)
+        replaced: ConnectedClient | None = None
+
+        async with self._state_lock:
+            room_conns = self._rooms.setdefault(code, set())
+            existing = self._by_identity.get(ident)
+            if existing is not None and existing is not client:
+                replaced = existing
+                room_conns.discard(existing)
+                conn_delta = 0
+            else:
+                if len(room_conns) >= self.settings.MAX_CONNECTIONS_PER_ROOM:
+                    if not room_conns:
+                        self._rooms.pop(code, None)
+                    raise AppError(
+                        "ROOM_CONNECTION_LIMIT",
+                        "Room has reached maximum active WebSocket connections.",
+                        429,
+                    )
+                conn_delta = 1
+
+            room_conns.add(client)
+            self._by_identity[ident] = client
+
+            # Cancel pending grace timers for this identity
+            if client.principal.role == "host":
+                self._cancel_host_grace_timer(code)
+            elif client.principal.role == "player" and client.principal.player_id:
+                self._cancel_lobby_player_timer(code, client.principal.player_id)
+
+        try:
+            status = await self.room_service.mark_connected(
+                code=code,
+                role=client.principal.role,
+                player_id=client.principal.player_id,
+                conn_delta=conn_delta,
+            )
+        except Exception:
+            async with self._state_lock:
+                if self._by_identity.get(ident) is client:
+                    self._by_identity.pop(ident, None)
+                conns = self._rooms.get(code)
+                if conns is not None:
+                    conns.discard(client)
+                    if not conns:
+                        self._rooms.pop(code, None)
+            raise
+
+        if replaced is not None:
+            await self._close_replaced_client(replaced)
+
+        return status, replaced
 
     async def unregister_connection(self, client: ConnectedClient) -> None:
+        """Unregister socket only if it is still the active socket for its identity."""
         code = client.principal.room_code
-        conns = self._rooms.get(code)
-        if conns is not None:
-            conns.discard(client)
-            if not conns:
-                self._rooms.pop(code, None)
+        ident = _identity_key(client.principal)
 
-        # If a player disconnected mid-question, remaining connected players may all have answered
-        if client.principal.role == "player":
-            await self._maybe_auto_close_if_all_answered(code)
+        async with self._state_lock:
+            if self._by_identity.get(ident) is not client:
+                return
+            self._by_identity.pop(ident, None)
+            conns = self._rooms.get(code)
+            if conns is not None:
+                conns.discard(client)
+                if not conns:
+                    self._rooms.pop(code, None)
+
+        status = await self.room_service.mark_disconnected(
+            code=code,
+            role=client.principal.role,
+            player_id=client.principal.player_id,
+        )
+        if status is None:
+            return
+
+        await self.broadcast_presence_update(code, status)
+
+        if client.principal.role == "host" and status in (
+            RoomState.LOBBY,
+            RoomState.QUESTION_OPEN,
+            RoomState.QUESTION_CLOSED,
+        ):
+            self._schedule_host_grace_timer(code)
+        elif client.principal.role == "player" and client.principal.player_id:
+            if status == RoomState.LOBBY:
+                self._schedule_lobby_player_timer(code, client.principal.player_id)
+            elif status == RoomState.QUESTION_OPEN:
+                await self._maybe_auto_close_if_all_answered(code)
 
     def get_connected_player_ids(self, code: str) -> set[str]:
         conns = self._rooms.get(code, set())
@@ -91,14 +216,36 @@ class GameCoordinator:
         }
 
     async def broadcast_lobby_update(self, code: str) -> None:
-        players = await self.room_service.get_lobby_players(code)
-        msg = LobbyUpdateMessage(player_count=len(players), players=players)
+        host_connected, players = await self.room_service.get_presence(code)
+        msg = LobbyUpdateMessage(
+            player_count=len(players),
+            host_connected=host_connected,
+            players=players,
+        )
         await self._broadcast(code, msg.model_dump_json())
+
+    async def broadcast_presence_update(
+        self,
+        code: str,
+        status: RoomState | None = None,
+        exclude: ConnectedClient | None = None,
+    ) -> None:
+        host_connected, players = await self.room_service.get_presence(code)
+        presence = PresenceUpdateMessage(host_connected=host_connected, players=players)
+        await self._broadcast(code, presence.model_dump_json(), exclude=exclude)
+        if status == RoomState.LOBBY:
+            lobby = LobbyUpdateMessage(
+                player_count=len(players),
+                host_connected=host_connected,
+                players=players,
+            )
+            await self._broadcast(code, lobby.model_dump_json(), exclude=exclude)
 
     async def handle_start_game(self, client: ConnectedClient) -> None:
         self._require_host(client)
         code = client.principal.room_code
         opened = await self.room_service.start_game(code)
+        self._cancel_all_lobby_player_timers(code)
         await self._on_question_opened(code, opened)
 
     async def handle_next_question(self, client: ConnectedClient) -> None:
@@ -107,6 +254,7 @@ class GameCoordinator:
         opened = await self.room_service.next_question(code)
         if opened is None:
             self._cancel_timer(code)
+            self._cancel_host_grace_timer(code)
             leaderboard = await self.room_service.get_leaderboard(code)
             finished = GameFinishedMessage(reason="completed", leaderboard=leaderboard)
             await self._broadcast(code, finished.model_dump_json())
@@ -132,6 +280,8 @@ class GameCoordinator:
         self._require_host(client)
         code = client.principal.room_code
         self._cancel_timer(code)
+        self._cancel_host_grace_timer(code)
+        self._cancel_all_lobby_player_timers(code)
         leaderboard = await self.room_service.end_game(code)
         finished = GameFinishedMessage(reason="host_ended", leaderboard=leaderboard)
         await self._broadcast(code, finished.model_dump_json())
@@ -177,11 +327,37 @@ class GameCoordinator:
         await self._broadcast(code, leaderboard_msg.model_dump_json())
         return True
 
+    async def end_game_host_left(self, code: str) -> bool:
+        """Atomic CAS ending game when host grace expires; broadcasts exactly once."""
+        leaderboard = await self.room_service.try_end_game_host_left(
+            code, self.settings.RECONNECT_GRACE_SECONDS
+        )
+        if leaderboard is None:
+            return False
+
+        self._cancel_timer(code)
+        self._cancel_all_lobby_player_timers(code)
+        finished = GameFinishedMessage(reason="host_left", leaderboard=leaderboard)
+        await self._broadcast(code, finished.model_dump_json())
+        return True
+
     async def shutdown(self) -> None:
-        """Cancel all active question timers on server shutdown."""
+        """Cancel all active timers and background cleanup loop on server shutdown."""
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            self._cleanup_task.cancel()
+        self._cleanup_task = None
+
         for task in list(self._timers.values()):
             task.cancel()
         self._timers.clear()
+
+        for task in list(self._host_grace_timers.values()):
+            task.cancel()
+        self._host_grace_timers.clear()
+
+        for task in list(self._lobby_player_timers.values()):
+            task.cancel()
+        self._lobby_player_timers.clear()
 
     async def send_error(self, client: ConnectedClient, code: str, message: str) -> None:
         payload = ErrorMessage(error=ErrorDetail(code=code, message=message)).model_dump_json()
@@ -232,6 +408,73 @@ class GameCoordinator:
         if not task.done():
             task.cancel()
 
+    def _schedule_host_grace_timer(self, code: str) -> None:
+        self._cancel_host_grace_timer(code)
+        delay_sec = self.settings.RECONNECT_GRACE_SECONDS
+
+        async def _host_grace_task() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                self._host_grace_timers.pop(code, None)
+                await self.end_game_host_left(code)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Host grace timer failed for room %s", code)
+
+        self._host_grace_timers[code] = asyncio.create_task(_host_grace_task())
+
+    def _cancel_host_grace_timer(self, code: str) -> None:
+        task = self._host_grace_timers.pop(code, None)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_lobby_player_timer(self, code: str, player_id: str) -> None:
+        self._cancel_lobby_player_timer(code, player_id)
+        delay_sec = self.settings.RECONNECT_GRACE_SECONDS
+        key = (code, player_id)
+
+        async def _lobby_player_task() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                self._lobby_player_timers.pop(key, None)
+                removed = await self.room_service.try_remove_lobby_player(
+                    code, player_id, delay_sec
+                )
+                if removed:
+                    await self.broadcast_lobby_update(code)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception(
+                    "Lobby player grace timer failed for room %s player=%s",
+                    code,
+                    player_id,
+                )
+
+        self._lobby_player_timers[key] = asyncio.create_task(_lobby_player_task())
+
+    def _cancel_lobby_player_timer(self, code: str, player_id: str) -> None:
+        task = self._lobby_player_timers.pop((code, player_id), None)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _cancel_all_lobby_player_timers(self, code: str) -> None:
+        for key in [k for k in self._lobby_player_timers if k[0] == code]:
+            task = self._lobby_player_timers.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    async def _cleanup_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(self.settings.CLEANUP_INTERVAL_SECONDS)
+                await self.room_service.cleanup_candidate_rooms()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Background room cleanup pass failed")
+
     async def _maybe_auto_close_if_all_answered(
         self, code: str, expected_q_idx: int | None = None
     ) -> None:
@@ -254,8 +497,10 @@ class GameCoordinator:
                 code, expected_q_idx=current_q, reason="all_answered"
             )
 
-    async def _broadcast(self, code: str, payload: str) -> None:
-        targets = list(self._rooms.get(code, ()))
+    async def _broadcast(
+        self, code: str, payload: str, exclude: ConnectedClient | None = None
+    ) -> None:
+        targets = [c for c in self._rooms.get(code, ()) if c is not exclude]
         if not targets:
             return
         await asyncio.gather(
@@ -263,16 +508,32 @@ class GameCoordinator:
             return_exceptions=True,
         )
 
+    async def _close_replaced_client(self, old_client: ConnectedClient) -> None:
+        try:
+            err = ErrorMessage(
+                error=ErrorDetail(
+                    code="SESSION_REPLACED",
+                    message="Connection replaced by a newer session with the same token.",
+                )
+            ).model_dump_json()
+            async with old_client.send_lock:
+                await asyncio.wait_for(old_client.websocket.send_text(err), timeout=0.5)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(
+                old_client.websocket.close(code=4002, reason="Replaced by newer connection"),
+                timeout=0.5,
+            )
+        except Exception:
+            pass
+
     async def _drop_client(self, client: ConnectedClient) -> None:
-        conns = self._rooms.get(client.principal.room_code)
-        if conns is not None:
-            conns.discard(client)
-            if not conns:
-                self._rooms.pop(client.principal.room_code, None)
         try:
             await asyncio.wait_for(client.websocket.close(code=1001), timeout=0.5)
         except Exception:
             pass
+        await self.unregister_connection(client)
 
     @staticmethod
     def _require_host(client: ConnectedClient) -> None:

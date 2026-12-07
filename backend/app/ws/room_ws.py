@@ -1,4 +1,4 @@
-"""WebSocket handler for real-time room authentication and gameplay."""
+"""WebSocket handler with Origin checks, per-IP caps, reconnect sync, and abuse disconnect."""
 
 import asyncio
 import json
@@ -6,10 +6,11 @@ import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.security import is_origin_allowed
+from app.core.security import extract_client_ip, is_origin_allowed
 from app.models.room import RoomState
 from app.models.ws_messages import (
     CLIENT_MESSAGE_ADAPTER,
@@ -57,11 +58,7 @@ async def _send_raw_error(websocket: WebSocket, code: str, message: str) -> None
 async def _receive_text_frame(
     websocket: WebSocket, max_bytes: int
 ) -> tuple[str | None, tuple[str, str] | None]:
-    """Receive one WebSocket frame and enforce text + size limits.
-
-    Returns (text, None) on success, (None, (err_code, err_msg)) on invalid frame,
-    or raises WebSocketDisconnect on disconnect.
-    """
+    """Receive one WebSocket frame and enforce text + size limits."""
     raw_event = await websocket.receive()
     event_type = raw_event.get("type")
     if event_type == "websocket.disconnect":
@@ -113,7 +110,7 @@ def _parse_client_message(text: str) -> object:
 
 @router.websocket("/ws/rooms/{code}")
 async def room_websocket(websocket: WebSocket, code: str) -> None:
-    """Real-time room WebSocket endpoint with Origin check and 5s auth handshake."""
+    """Real-time room WebSocket endpoint with Origin check, IP caps, and state sync."""
     settings: Settings = websocket.app.state.settings
     room_service: RoomService = websocket.app.state.room_service
     coordinator: GameCoordinator = websocket.app.state.coordinator
@@ -122,6 +119,18 @@ async def room_websocket(websocket: WebSocket, code: str) -> None:
     if not is_origin_allowed(
         origin, settings.CORS_ORIGINS, settings.ALLOW_MISSING_ORIGIN
     ):
+        await websocket.close(code=1008)
+        return
+
+    peer_host = websocket.client.host if websocket.client else None
+    client_ip = extract_client_ip(
+        headers=websocket.headers,
+        peer_host=peer_host,
+        trust_proxy_headers=settings.TRUST_PROXY_HEADERS,
+        trusted_proxy_cidrs=settings.TRUSTED_PROXY_CIDRS,
+    )
+    ip_hash = room_service.hash_client_ip(client_ip)
+    if not coordinator.try_acquire_ip_slot(ip_hash):
         await websocket.close(code=1008)
         return
 
@@ -169,16 +178,17 @@ async def room_websocket(websocket: WebSocket, code: str) -> None:
             )
         except AppError as exc:
             await _send_raw_error(websocket, exc.code, exc.message)
-            await websocket.close(code=4001)
+            close_code = 4004 if exc.code == "ROOM_NOT_FOUND" else 4001
+            await websocket.close(code=close_code)
+            return
+        except RedisError:
+            await _send_raw_error(
+                websocket, "SERVICE_UNAVAILABLE", "Backing data store is unavailable."
+            )
+            await websocket.close(code=1013)
             return
 
-        status = await room_service.get_room_status(normalized_code)
-        if status is None:
-            await _send_raw_error(websocket, "ROOM_NOT_FOUND", "Room does not exist.")
-            await websocket.close(code=4004)
-            return
-
-        client = ConnectedClient(
+        candidate = ConnectedClient(
             websocket=websocket,
             principal=principal,
             rate_limiter=SlidingWindowRateLimiter(
@@ -186,7 +196,24 @@ async def room_websocket(websocket: WebSocket, code: str) -> None:
                 window_seconds=settings.WS_RATE_LIMIT_WINDOW_SECONDS,
             ),
         )
-        coordinator.register_connection(client)
+
+        try:
+            status, _replaced = await coordinator.register_connection(candidate)
+        except AppError as exc:
+            await _send_raw_error(websocket, exc.code, exc.message)
+            await websocket.close(code=1008)
+            return
+        except RedisError:
+            await _send_raw_error(
+                websocket, "SERVICE_UNAVAILABLE", "Backing data store is unavailable."
+            )
+            await websocket.close(code=1013)
+            return
+
+        client = candidate
+
+        # Notify existing room peers before sending handshake frames to this socket
+        await coordinator.broadcast_presence_update(normalized_code, status, exclude=client)
 
         auth_ok = AuthOkMessage(
             role=principal.role,  # type: ignore[arg-type]
@@ -197,9 +224,14 @@ async def room_websocket(websocket: WebSocket, code: str) -> None:
         )
         await coordinator.send_json_text(client, auth_ok.model_dump_json())
 
+        # Maintain Step 1 initial frame order (lobby_update / question) followed by full state_sync
         if status == RoomState.LOBBY:
-            players = await room_service.get_lobby_players(normalized_code)
-            lobby_msg = LobbyUpdateMessage(player_count=len(players), players=players)
+            host_connected, players = await room_service.get_presence(normalized_code)
+            lobby_msg = LobbyUpdateMessage(
+                player_count=len(players),
+                host_connected=host_connected,
+                players=players,
+            )
             await coordinator.send_json_text(client, lobby_msg.model_dump_json())
         elif status == RoomState.QUESTION_OPEN:
             current_q = await room_service.get_current_question_message_if_open(
@@ -208,17 +240,24 @@ async def room_websocket(websocket: WebSocket, code: str) -> None:
             if current_q is not None:
                 await coordinator.send_json_text(client, current_q.model_dump_json())
 
+        state_sync = await room_service.build_state_sync(normalized_code, principal)
+        await coordinator.send_json_text(client, state_sync.model_dump_json())
+
         # Step 2: Authenticated message loop
         while True:
             text, frame_err = await _receive_text_frame(
                 websocket, settings.WS_MAX_MESSAGE_BYTES
             )
             if not client.rate_limiter.allow():
+                client.rate_limit_violations += 1
                 await coordinator.send_error(
                     client,
                     "RATE_LIMITED",
                     "Too many WebSocket messages; slow down.",
                 )
+                if client.rate_limit_violations >= settings.WS_RATE_LIMIT_MAX_VIOLATIONS:
+                    await websocket.close(code=4008, reason="Rate limit exceeded")
+                    return
                 continue
 
             if frame_err is not None or text is None:
@@ -262,5 +301,6 @@ async def room_websocket(websocket: WebSocket, code: str) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        coordinator.release_ip_slot(ip_hash)
         if client is not None:
             await coordinator.unregister_connection(client)

@@ -17,6 +17,7 @@ from app.main import create_app
 
 TEST_ORIGIN = "http://localhost:3000"
 TEST_SECRET = "a" * 64
+TEST_IP_SECRET = "b" * 64
 
 
 def _find_free_port() -> int:
@@ -29,30 +30,44 @@ def make_test_settings(**overrides: object) -> Settings:
     """Build isolated Settings targeting real Valkey test DB with unique key prefix."""
     base_valkey_test_url = os.environ.get("VALKEY_TEST_URL")
     if not base_valkey_test_url:
-        # Read default test URL from backend/.env if present
         base_valkey_test_url = get_settings().VALKEY_TEST_URL
 
     prefix = f"quiz_test:{uuid.uuid4().hex[:12]}:"
     params: dict[str, object] = {
         "TOKEN_HASH_SECRET": TEST_SECRET,
+        "IP_HASH_SECRET": TEST_IP_SECRET,
         "VALKEY_URL": base_valkey_test_url,
         "VALKEY_TEST_URL": base_valkey_test_url,
         "VALKEY_KEY_PREFIX": prefix,
         "CORS_ORIGINS": [TEST_ORIGIN, "http://127.0.0.1:3000"],
         "ALLOW_MISSING_ORIGIN": False,
+        "TRUST_PROXY_HEADERS": False,
+        "TRUSTED_PROXY_CIDRS": ["127.0.0.1/32", "::1/128"],
         "MAX_PLAYERS_PER_ROOM": 50,
         "ROOM_TTL_SECONDS": 3600,
+        "RECONNECT_GRACE_SECONDS": 60.0,
+        "FINISHED_ROOM_RETENTION_SECONDS": 600,
+        "ABANDONED_ROOM_IDLE_SECONDS": 1800,
+        "CLEANUP_INTERVAL_SECONDS": 30.0,
+        "RATE_LIMIT_CREATE_MAX": 100,
+        "RATE_LIMIT_CREATE_WINDOW_SECONDS": 3600,
+        "RATE_LIMIT_JOIN_MAX": 500,
+        "RATE_LIMIT_JOIN_WINDOW_SECONDS": 60,
+        "MAX_OPEN_ROOMS": 200,
+        "MAX_CONNECTIONS_PER_ROOM": 100,
+        "MAX_SOCKETS_PER_IP": 200,
         "WS_AUTH_TIMEOUT_SECONDS": 5.0,
         "WS_MAX_MESSAGE_BYTES": 4096,
         "WS_RATE_LIMIT_MAX_MESSAGES": 100,
         "WS_RATE_LIMIT_WINDOW_SECONDS": 5.0,
+        "WS_RATE_LIMIT_MAX_VIOLATIONS": 3,
         "WS_SEND_TIMEOUT_SECONDS": 1.0,
     }
     params.update(overrides)
     return Settings(**params)  # type: ignore[arg-type]
 
 
-async def _cleanup_prefix(valkey_url: str, prefix: str) -> None:
+async def cleanup_prefix(valkey_url: str, prefix: str) -> None:
     client = create_valkey_client(valkey_url)
     try:
         keys = [k async for k in client.scan_iter(match=f"{prefix}*")]
@@ -65,12 +80,10 @@ async def _cleanup_prefix(valkey_url: str, prefix: str) -> None:
 @pytest.fixture
 def server_factory() -> Callable[..., object]:
     """Return an async context manager launching a real Uvicorn server for tests."""
-    created_prefixes: list[tuple[str, str]] = []
 
     @asynccontextmanager
     async def _start(**setting_overrides: object) -> AsyncIterator[dict[str, object]]:
         test_settings = make_test_settings(**setting_overrides)
-        created_prefixes.append((test_settings.VALKEY_URL, test_settings.VALKEY_KEY_PREFIX))
 
         app = create_app(test_settings)
         port = _find_free_port()
@@ -80,6 +93,7 @@ def server_factory() -> Callable[..., object]:
             port=port,
             log_level="warning",
             lifespan="on",
+            proxy_headers=False,
         )
         server = uvicorn.Server(config)
         serve_task = asyncio.create_task(server.serve())
@@ -101,7 +115,7 @@ def server_factory() -> Callable[..., object]:
             finally:
                 server.should_exit = True
                 await serve_task
-                await _cleanup_prefix(
+                await cleanup_prefix(
                     test_settings.VALKEY_URL, test_settings.VALKEY_KEY_PREFIX
                 )
 

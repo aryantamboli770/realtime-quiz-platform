@@ -190,6 +190,7 @@ async def test_join_rejected_after_game_starts(live_server: dict) -> None:
         await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
         assert json.loads(await host_ws.recv())["type"] == "auth_ok"
         assert json.loads(await host_ws.recv())["type"] == "lobby_update"
+        assert json.loads(await host_ws.recv())["type"] == "state_sync"
 
         await host_ws.send(json.dumps({"type": "start_game"}))
         assert json.loads(await host_ws.recv())["type"] == "question"

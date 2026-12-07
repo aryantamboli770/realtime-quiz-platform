@@ -74,11 +74,19 @@ class AuthOkMessage(BaseModel):
 class LobbyPlayer(BaseModel):
     player_id: str
     nickname: str
+    connected: bool = True
 
 
 class LobbyUpdateMessage(BaseModel):
     type: Literal["lobby_update"] = "lobby_update"
     player_count: int
+    host_connected: bool = True
+    players: list[LobbyPlayer]
+
+
+class PresenceUpdateMessage(BaseModel):
+    type: Literal["presence_update"] = "presence_update"
+    host_connected: bool
     players: list[LobbyPlayer]
 
 
@@ -125,9 +133,23 @@ class LeaderboardMessage(BaseModel):
     entries: list[LeaderboardEntry]
 
 
+class StateSyncMessage(BaseModel):
+    type: Literal["state_sync"] = "state_sync"
+    room_code: str
+    status: RoomState
+    host_connected: bool
+    players: list[LobbyPlayer]
+    current_question_index: int
+    total_questions: int
+    current_question: QuestionMessage | None = None
+    correct_index: int | None = None
+    has_answered: bool | None = None
+    leaderboard: list[LeaderboardEntry]
+
+
 class GameFinishedMessage(BaseModel):
     type: Literal["game_finished"] = "game_finished"
-    reason: Literal["completed", "host_ended"]
+    reason: Literal["completed", "host_ended", "host_left"]
     leaderboard: list[LeaderboardEntry]
 
 

@@ -1,17 +1,20 @@
-"""Valkey-backed room lifecycle, auth, and atomic gameplay state service."""
+"""Valkey-backed room lifecycle, auth, rate limiting, recovery, and cleanup service."""
 
 from dataclasses import dataclass
 import json
 from typing import Callable
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import (
+    derive_ip_hash_key,
     generate_player_id,
     generate_room_code,
     generate_token,
+    hash_ip,
     hash_token,
     normalize_nickname,
 )
@@ -28,13 +31,21 @@ from app.models.ws_messages import (
     LobbyPlayer,
     PlayerQuestionResult,
     QuestionMessage,
+    StateSyncMessage,
 )
 from app.services.lua_scripts import (
+    CLEANUP_ROOM_LUA,
     CLOSE_QUESTION_LUA,
     CREATE_ROOM_LUA,
     END_GAME_LUA,
+    HOST_LEFT_END_LUA,
     JOIN_ROOM_LUA,
+    MARK_CONNECTION_LUA,
+    MARK_DISCONNECTION_LUA,
     NEXT_QUESTION_LUA,
+    RATE_LIMIT_LUA,
+    REMOVE_LOBBY_PLAYER_LUA,
+    RESET_STALE_CONNECTIONS_LUA,
     START_GAME_LUA,
     SUBMIT_ANSWER_LUA,
 )
@@ -73,6 +84,17 @@ class ClosedQuestionSnapshot:
     leaderboard: list[LeaderboardEntry]
 
 
+@dataclass(frozen=True)
+class RecoveredRoom:
+    """Open room state recovered from Valkey on server startup."""
+
+    code: str
+    status: RoomState
+    current_question: int
+    deadline_ms: int
+    now_ms: int
+
+
 class RoomService:
     """Encapsulates all Valkey reads and atomic Lua state mutations for rooms."""
 
@@ -87,15 +109,59 @@ class RoomService:
         self.keys = ValkeyKeys(settings.VALKEY_KEY_PREFIX)
         self.code_generator = code_generator
         self._secret = settings.TOKEN_HASH_SECRET.get_secret_value()
+        explicit_ip_secret = (
+            settings.IP_HASH_SECRET.get_secret_value()
+            if settings.IP_HASH_SECRET is not None
+            else None
+        )
+        self._ip_hash_key = derive_ip_hash_key(self._secret, explicit_ip_secret)
 
         # Register Lua scripts once per service instance
         self._create_room = valkey.register_script(CREATE_ROOM_LUA)
         self._join_room = valkey.register_script(JOIN_ROOM_LUA)
+        self._mark_connection = valkey.register_script(MARK_CONNECTION_LUA)
+        self._mark_disconnection = valkey.register_script(MARK_DISCONNECTION_LUA)
+        self._reset_stale_connections = valkey.register_script(RESET_STALE_CONNECTIONS_LUA)
+        self._host_left_end = valkey.register_script(HOST_LEFT_END_LUA)
+        self._remove_lobby_player = valkey.register_script(REMOVE_LOBBY_PLAYER_LUA)
         self._start_game = valkey.register_script(START_GAME_LUA)
         self._next_question = valkey.register_script(NEXT_QUESTION_LUA)
         self._submit_answer = valkey.register_script(SUBMIT_ANSWER_LUA)
         self._close_question = valkey.register_script(CLOSE_QUESTION_LUA)
         self._end_game = valkey.register_script(END_GAME_LUA)
+        self._cleanup_room = valkey.register_script(CLEANUP_ROOM_LUA)
+        self._rate_limit = valkey.register_script(RATE_LIMIT_LUA)
+
+    def hash_client_ip(self, client_ip: str) -> str:
+        """Compute domain-separated HMAC digest of client IP."""
+        return hash_ip(client_ip, self._ip_hash_key)
+
+    async def enforce_ip_rate_limit(
+        self, scope: str, client_ip: str, max_requests: int, window_seconds: int
+    ) -> None:
+        """Atomically enforce per-IP HTTP rate limit in Valkey; fail closed on outage."""
+        ip_digest = self.hash_client_ip(client_ip)
+        try:
+            res = await self._rate_limit(
+                keys=[self.keys.rate_limit(scope, ip_digest)],
+                args=[str(max_requests), str(window_seconds)],
+            )
+        except RedisError as exc:
+            raise AppError(
+                code="SERVICE_UNAVAILABLE",
+                message="Backing data store is unavailable.",
+                status_code=503,
+            ) from exc
+
+        allowed = int(res[0]) == 1
+        retry_after = max(1, int(res[1]))
+        if not allowed:
+            raise AppError(
+                code="RATE_LIMITED",
+                message="Too many requests from this client. Please retry later.",
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
 
     async def create_room(self, payload: CreateRoomRequest) -> CreateRoomResponse:
         """Create a room with an atomically claimed 6-char code and hashed host token."""
@@ -104,31 +170,50 @@ class RoomService:
         quiz_json = json.dumps(payload.model_dump(mode="json"))
         ttl = str(self.settings.ROOM_TTL_SECONDS)
 
-        for _ in range(MAX_CODE_ATTEMPTS):
-            code = self.code_generator()
-            res = await self._create_room(
-                keys=[
-                    self.keys.room_claim(code),
-                    self.keys.room_meta(code),
-                    self.keys.room_quiz(code),
-                    self.keys.room_tokens(code),
-                ],
-                args=[
-                    payload.title,
-                    host_token_hash,
-                    str(len(payload.questions)),
-                    str(self.settings.MAX_PLAYERS_PER_ROOM),
-                    quiz_json,
-                    ttl,
-                ],
-            )
-            if res and res[0] == "OK":
-                return CreateRoomResponse(
-                    code=code,
-                    host_token=host_token,
-                    status=RoomState.LOBBY,
-                    question_count=len(payload.questions),
+        try:
+            for _ in range(MAX_CODE_ATTEMPTS):
+                code = self.code_generator()
+                res = await self._create_room(
+                    keys=[
+                        self.keys.room_claim(code),
+                        self.keys.room_meta(code),
+                        self.keys.room_quiz(code),
+                        self.keys.room_tokens(code),
+                        self.keys.active_rooms(),
+                    ],
+                    args=[
+                        code,
+                        payload.title,
+                        host_token_hash,
+                        str(len(payload.questions)),
+                        str(self.settings.MAX_PLAYERS_PER_ROOM),
+                        quiz_json,
+                        ttl,
+                        str(self.settings.MAX_OPEN_ROOMS),
+                    ],
                 )
+                if res and res[0] == "MAX_ROOMS":
+                    raise AppError(
+                        code="CAPACITY_EXCEEDED",
+                        message="Server has reached maximum open rooms. Please retry later.",
+                        status_code=503,
+                        headers={"Retry-After": "30"},
+                    )
+                if res and res[0] == "OK":
+                    return CreateRoomResponse(
+                        code=code,
+                        host_token=host_token,
+                        status=RoomState.LOBBY,
+                        question_count=len(payload.questions),
+                    )
+        except AppError:
+            raise
+        except RedisError as exc:
+            raise AppError(
+                code="SERVICE_UNAVAILABLE",
+                message="Backing data store is unavailable.",
+                status_code=503,
+            ) from exc
 
         raise AppError(
             code="CODE_ALLOCATION_FAILED",
@@ -144,16 +229,24 @@ class RoomService:
         player_token = generate_token()
         player_token_hash = hash_token(player_token, self._secret)
 
-        res = await self._join_room(
-            keys=self.keys.all_base_keys(normalized_code),
-            args=[
-                player_id,
-                display_nickname,
-                norm_nickname,
-                player_token_hash,
-                str(self.settings.ROOM_TTL_SECONDS),
-            ],
-        )
+        try:
+            res = await self._join_room(
+                keys=self.keys.all_base_keys(normalized_code),
+                args=[
+                    player_id,
+                    display_nickname,
+                    norm_nickname,
+                    player_token_hash,
+                    str(self.settings.ROOM_TTL_SECONDS),
+                ],
+            )
+        except RedisError as exc:
+            raise AppError(
+                code="SERVICE_UNAVAILABLE",
+                message="Backing data store is unavailable.",
+                status_code=503,
+            ) from exc
+
         if res[0] == "ERR":
             err = res[1]
             if err == "ROOM_NOT_FOUND":
@@ -209,12 +302,21 @@ class RoomService:
         """Verify raw token belongs to this exact room and return principal."""
         normalized_code = code.strip().upper()
         meta_key = self.keys.room_meta(normalized_code)
-        if await self.valkey.exists(meta_key) == 0:
+        status_raw = await self.valkey.hget(meta_key, "status")
+        if status_raw is None:
             raise AppError("ROOM_NOT_FOUND", "Room does not exist.", 404)
 
         token_hash = hash_token(raw_token, self._secret)
-        token_raw = await self.valkey.hget(self.keys.room_tokens(normalized_code), token_hash)
+        token_raw = await self.valkey.hget(
+            self.keys.room_tokens(normalized_code), token_hash
+        )
         if token_raw is None:
+            if status_raw == RoomState.LOBBY.value:
+                raise AppError(
+                    "UNAUTHORIZED",
+                    "Session token is invalid or expired. Please rejoin the room.",
+                    401,
+                )
             raise AppError("UNAUTHORIZED", "Invalid token for this room.", 401)
 
         token_data = json.loads(token_raw)
@@ -227,7 +329,11 @@ class RoomService:
                 self.keys.room_players(normalized_code), player_id
             )
             if player_raw is None:
-                raise AppError("UNAUTHORIZED", "Player record not found.", 401)
+                raise AppError(
+                    "UNAUTHORIZED",
+                    "Player session was removed from the lobby. Please rejoin the room.",
+                    401,
+                )
             nickname = json.loads(player_raw)["nickname"]
 
         return AuthenticatedPrincipal(
@@ -237,18 +343,170 @@ class RoomService:
             nickname=nickname,
         )
 
+    async def mark_connected(
+        self, code: str, role: str, player_id: str | None, conn_delta: int
+    ) -> RoomState:
+        """Atomically record WS connect/reconnect in Valkey and refresh activity."""
+        res = await self._mark_connection(
+            keys=self.keys.all_base_keys(code),
+            args=[
+                role,
+                player_id or "",
+                str(conn_delta),
+                str(self.settings.ROOM_TTL_SECONDS),
+            ],
+        )
+        if res[0] == "ERR":
+            self._raise_state_error(res[1])
+        return RoomState(res[1])
+
+    async def mark_disconnected(
+        self, code: str, role: str, player_id: str | None
+    ) -> RoomState | None:
+        """Atomically record WS disconnect in Valkey and refresh activity."""
+        res = await self._mark_disconnection(
+            keys=self.keys.all_base_keys(code),
+            args=[role, player_id or "", str(self.settings.ROOM_TTL_SECONDS)],
+        )
+        if res[0] == "ERR":
+            return None
+        return RoomState(res[1])
+
+    async def try_end_game_host_left(
+        self, code: str, grace_seconds: float
+    ) -> list[LeaderboardEntry] | None:
+        """Atomic CAS ending game as FINISHED if host is still disconnected past grace."""
+        grace_ms = max(0, int(grace_seconds * 1000))
+        res = await self._host_left_end(
+            keys=self.keys.all_base_keys(code),
+            args=[str(grace_ms), str(self.settings.ROOM_TTL_SECONDS)],
+        )
+        if not res or res[0] != "OK":
+            return None
+        return await self.get_leaderboard(code)
+
+    async def try_remove_lobby_player(
+        self, code: str, player_id: str, grace_seconds: float
+    ) -> bool:
+        """Atomically evict disconnected LOBBY player past grace; frees slot & nickname."""
+        grace_ms = max(0, int(grace_seconds * 1000))
+        res = await self._remove_lobby_player(
+            keys=self.keys.all_base_keys(code),
+            args=[player_id, str(grace_ms), str(self.settings.ROOM_TTL_SECONDS)],
+        )
+        return bool(res and res[0] == "REMOVED")
+
     async def get_room_status(self, code: str) -> RoomState | None:
         status_raw = await self.valkey.hget(self.keys.room_meta(code), "status")
         return RoomState(status_raw) if status_raw is not None else None
 
-    async def get_lobby_players(self, code: str) -> list[LobbyPlayer]:
-        players_raw = await self.valkey.hgetall(self.keys.room_players(code))
+    async def get_presence(self, code: str) -> tuple[bool, list[LobbyPlayer]]:
+        """Return (host_connected, sorted players list with connected flags)."""
+        async with self.valkey.pipeline(transaction=False) as pipe:
+            pipe.hget(self.keys.room_meta(code), "host_connected")
+            pipe.hgetall(self.keys.room_players(code))
+            host_conn_raw, players_raw = await pipe.execute()
+
+        host_connected = host_conn_raw == "1"
         parsed = [json.loads(raw) for raw in players_raw.values()]
-        parsed.sort(key=lambda item: (int(item["joined_at_ms"]), item["nickname"].casefold()))
-        return [
-            LobbyPlayer(player_id=item["player_id"], nickname=item["nickname"])
+        parsed.sort(
+            key=lambda item: (int(item["joined_at_ms"]), item["nickname"].casefold())
+        )
+        players = [
+            LobbyPlayer(
+                player_id=item["player_id"],
+                nickname=item["nickname"],
+                connected=bool(item.get("connected", False)),
+            )
             for item in parsed
         ]
+        return host_connected, players
+
+    async def get_lobby_players(self, code: str) -> list[LobbyPlayer]:
+        _, players = await self.get_presence(code)
+        return players
+
+    async def build_state_sync(
+        self, code: str, principal: AuthenticatedPrincipal
+    ) -> StateSyncMessage:
+        """Build complete current state snapshot safe for the caller's role & room state."""
+        async with self.valkey.pipeline(transaction=False) as pipe:
+            pipe.hgetall(self.keys.room_meta(code))
+            pipe.get(self.keys.room_quiz(code))
+            pipe.hgetall(self.keys.room_players(code))
+            pipe.hgetall(self.keys.room_scores(code))
+            pipe.hgetall(self.keys.room_times(code))
+            meta, quiz_raw, players_raw, scores_raw, times_raw = await pipe.execute()
+
+        if not meta or quiz_raw is None:
+            raise AppError("ROOM_NOT_FOUND", "Room does not exist.", 404)
+
+        status = RoomState(meta["status"])
+        current_q = int(meta["current_q"])
+        deadline_ms = int(meta.get("q_deadline_ms", 0))
+        host_connected = meta.get("host_connected") == "1"
+
+        quiz = json.loads(quiz_raw)
+        total_questions = len(quiz["questions"])
+
+        players_dict = {pid: json.loads(raw) for pid, raw in players_raw.items()}
+        sorted_players = sorted(
+            players_dict.values(),
+            key=lambda item: (int(item["joined_at_ms"]), item["nickname"].casefold()),
+        )
+        lobby_players = [
+            LobbyPlayer(
+                player_id=item["player_id"],
+                nickname=item["nickname"],
+                connected=bool(item.get("connected", False)),
+            )
+            for item in sorted_players
+        ]
+
+        current_question_msg: QuestionMessage | None = None
+        correct_index: int | None = None
+        has_answered: bool | None = None
+
+        if status == RoomState.QUESTION_OPEN and 0 <= current_q < total_questions:
+            q = quiz["questions"][current_q]
+            now_ms = await get_valkey_time_ms(self.valkey)
+            remaining_ms = max(0, deadline_ms - now_ms)
+            current_question_msg = QuestionMessage(
+                question_index=current_q,
+                total_questions=total_questions,
+                text=q["text"],
+                options=q["options"],
+                time_limit_sec=int(q["time_limit_sec"]),
+                remaining_ms=remaining_ms,
+            )
+        elif status == RoomState.QUESTION_CLOSED and 0 <= current_q < total_questions:
+            correct_index = int(quiz["questions"][current_q]["correct_index"])
+
+        if (
+            principal.role == "player"
+            and principal.player_id is not None
+            and status in (RoomState.QUESTION_OPEN, RoomState.QUESTION_CLOSED)
+            and 0 <= current_q < total_questions
+        ):
+            has_answered = bool(
+                await self.valkey.hexists(
+                    self.keys.question_answers(code, current_q), principal.player_id
+                )
+            )
+
+        leaderboard = build_leaderboard(players_dict, scores_raw, times_raw)
+        return StateSyncMessage(
+            room_code=code,
+            status=status,
+            host_connected=host_connected,
+            players=lobby_players,
+            current_question_index=current_q,
+            total_questions=total_questions,
+            current_question=current_question_msg,
+            correct_index=correct_index,
+            has_answered=has_answered,
+            leaderboard=leaderboard,
+        )
 
     async def start_game(self, code: str) -> OpenedQuestion:
         """Transition LOBBY -> QUESTION_OPEN (question 0)."""
@@ -319,10 +577,7 @@ class RoomService:
     async def try_close_question(
         self, code: str, expected_question_index: int
     ) -> ClosedQuestionSnapshot | None:
-        """Atomically CAS QUESTION_OPEN -> QUESTION_CLOSED.
-
-        Returns snapshot only to the caller that won the CAS; losers get None.
-        """
+        """Atomically CAS QUESTION_OPEN -> QUESTION_CLOSED."""
         res = await self._close_question(
             keys=[
                 *self.keys.all_base_keys(code),
@@ -368,6 +623,72 @@ class RoomService:
         q_idx = int(meta["current_q"])
         deadline_ms = int(meta["q_deadline_ms"])
         return await self._build_question_message(code, q_idx, deadline_ms)
+
+    async def scan_rooms_for_recovery(self) -> list[RecoveredRoom]:
+        """Scan Valkey rooms on startup, reset stale connection flags, and return open rooms."""
+        prefix = self.settings.VALKEY_KEY_PREFIX
+        pattern = f"{prefix}room:*:meta"
+        codes: set[str] = set(await self.valkey.smembers(self.keys.active_rooms()))
+        async for meta_key in self.valkey.scan_iter(match=pattern):
+            # Extract {code} from {prefix}room:{code}:meta
+            suffix = meta_key[len(f"{prefix}room:") :]
+            if suffix.endswith(":meta"):
+                codes.add(suffix[: -len(":meta")])
+
+        recovered: list[RecoveredRoom] = []
+        for code in sorted(codes):
+            await self.valkey.sadd(self.keys.active_rooms(), code)
+            reset_res = await self._reset_stale_connections(
+                keys=self.keys.all_base_keys(code),
+                args=[str(self.settings.ROOM_TTL_SECONDS)],
+            )
+            if not reset_res or reset_res[0] != "OK":
+                await self.valkey.srem(self.keys.active_rooms(), code)
+                continue
+
+            status = RoomState(reset_res[1])
+            now_ms = int(reset_res[2])
+            if status == RoomState.FINISHED:
+                continue
+
+            meta = await self.valkey.hgetall(self.keys.room_meta(code))
+            if not meta:
+                continue
+            recovered.append(
+                RecoveredRoom(
+                    code=code,
+                    status=status,
+                    current_question=int(meta.get("current_q", -1)),
+                    deadline_ms=int(meta.get("q_deadline_ms", 0)),
+                    now_ms=now_ms,
+                )
+            )
+        return recovered
+
+    async def cleanup_candidate_rooms(self) -> int:
+        """Run atomic Lua cleanup re-check across tracked rooms; return deleted count."""
+        codes = sorted(await self.valkey.smembers(self.keys.active_rooms()))
+        retention_ms = self.settings.FINISHED_ROOM_RETENTION_SECONDS * 1000
+        idle_ms = self.settings.ABANDONED_ROOM_IDLE_SECONDS * 1000
+        deleted = 0
+
+        for code in codes:
+            q_count_raw = await self.valkey.hget(self.keys.room_meta(code), "question_count")
+            q_count = int(q_count_raw) if q_count_raw is not None else 0
+            answer_keys = [
+                self.keys.question_answers(code, idx) for idx in range(q_count)
+            ]
+            res = await self._cleanup_room(
+                keys=[
+                    *self.keys.all_base_keys(code),
+                    self.keys.active_rooms(),
+                    *answer_keys,
+                ],
+                args=[code, str(retention_ms), str(idle_ms)],
+            )
+            if res and res[0] == "DELETED":
+                deleted += 1
+        return deleted
 
     async def _build_question_message(
         self, code: str, q_idx: int, deadline_ms: int
