@@ -1,0 +1,5 @@
+# Local host-development override: exposes Valkey on 127.0.0.1:6380 for pytest and local uvicorn.
+services:
+  valkey:
+    ports:
+      - "127.0.0.1:${VALKEY_PORT:-6380}:6379"

@@ -150,6 +150,14 @@ async def test_full_3_player_game_hidden_answer_client_score_ignored_and_transit
                 json.dumps({"type": "submit_answer", "question_index": 1, "option_index": 1})
             )
             assert json.loads(await ws2.recv()) == {"type": "answer_ack", "accepted": True}
+            # Host receives answer_progress with counts only; players do not
+            prog = await _recv_until_type(host_ws, "answer_progress")
+            assert prog == {
+                "type": "answer_progress",
+                "question_index": 1,
+                "answered_count": 1,
+                "total_players": 3,
+            }
 
             await host_ws.send(json.dumps({"type": "close_question"}))
             for ws in (host_ws, ws1, ws2, ws3):
@@ -387,3 +395,66 @@ async def test_wrong_answer_does_not_add_to_cumulative_tie_break_time(
         for entry in lb["entries"]:
             assert entry["score"] == 0
             assert entry["total_time_ms"] == 0
+
+
+async def test_answer_progress_host_only_counts_and_state_sync_answered_count(
+    live_server: dict,
+) -> None:
+    http = live_server["http"]
+    ws_base = live_server["ws_base_url"]
+    room = (await http.post("/api/rooms", json=sample_quiz(num_questions=1, time_limit_sec=20))).json()
+    code = room["code"]
+    ws_url = f"{ws_base}/ws/rooms/{code}"
+
+    p1 = (await http.post(f"/api/rooms/{code}/join", json={"nickname": "Alice"})).json()
+    p2 = (await http.post(f"/api/rooms/{code}/join", json={"nickname": "Bob"})).json()
+
+    async with (
+        websockets.connect(ws_url, origin=TEST_ORIGIN) as host_ws,
+        websockets.connect(ws_url, origin=TEST_ORIGIN) as ws1,
+        websockets.connect(ws_url, origin=TEST_ORIGIN) as ws2,
+    ):
+        await host_ws.send(json.dumps({"type": "auth", "token": room["host_token"]}))
+        await _recv_until_type(host_ws, "state_sync")
+        await ws1.send(json.dumps({"type": "auth", "token": p1["player_token"]}))
+        await _recv_until_type(ws1, "state_sync")
+        await ws2.send(json.dumps({"type": "auth", "token": p2["player_token"]}))
+        await _recv_until_type(ws2, "state_sync")
+
+        await host_ws.send(json.dumps({"type": "start_game"}))
+        await _recv_until_type(host_ws, "question")
+        await _recv_until_type(ws1, "question")
+        await _recv_until_type(ws2, "question")
+
+        # Alice submits answer
+        await ws1.send(
+            json.dumps({"type": "submit_answer", "question_index": 0, "option_index": 1})
+        )
+        assert json.loads(await ws1.recv()) == {"type": "answer_ack", "accepted": True}
+
+        # Host receives answer_progress with counts only (no option/correctness/identity)
+        prog = await _recv_until_type(host_ws, "answer_progress")
+        assert set(prog.keys()) == {"type", "question_index", "answered_count", "total_players"}
+        assert prog == {
+            "type": "answer_progress",
+            "question_index": 0,
+            "answered_count": 1,
+            "total_players": 2,
+        }
+
+        # Player 2 never receives answer_progress
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws2.recv(), timeout=0.1)
+
+        # Reconnect host and verify state_sync.answered_count == 1; reconnect player 2 -> answered_count == 0
+        async with (
+            websockets.connect(ws_url, origin=TEST_ORIGIN) as host_re,
+            websockets.connect(ws_url, origin=TEST_ORIGIN) as ws2_re,
+        ):
+            await host_re.send(json.dumps({"type": "auth", "token": room["host_token"]}))
+            host_sync = await _recv_until_type(host_re, "state_sync")
+            assert host_sync["answered_count"] == 1
+
+            await ws2_re.send(json.dumps({"type": "auth", "token": p2["player_token"]}))
+            p2_sync = await _recv_until_type(ws2_re, "state_sync")
+            assert p2_sync["answered_count"] == 0

@@ -266,3 +266,44 @@ async def test_ws_abuse_rate_limit_disconnects_with_4008(server_factory) -> None
                 await ws.recv()
             assert exc_info.value.rcvd is not None
             assert exc_info.value.rcvd.code == 4008
+
+
+async def test_ws_close_codes_4004_room_not_found_and_1013_valkey_down(
+    server_factory,
+) -> None:
+    async with server_factory() as ctx:
+        ws_base = ctx["ws_base_url"]
+
+        # 4004: room does not exist
+        async with websockets.connect(
+            f"{ws_base}/ws/rooms/NOPE99", origin=TEST_ORIGIN
+        ) as ws:
+            await ws.send(json.dumps({"type": "auth", "token": "some-token"}))
+            err = json.loads(await ws.recv())
+            assert err["error"]["code"] == "ROOM_NOT_FOUND"
+            with pytest.raises(ConnectionClosed) as exc_info:
+                await ws.recv()
+            assert exc_info.value.rcvd is not None
+            assert exc_info.value.rcvd.code == 4004
+
+        # 1013: Valkey unavailable during WS auth
+        from app.core.valkey import create_valkey_client as _create_client
+        from app.services.room_service import RoomService
+
+        dead_valkey = _create_client("redis://127.0.0.1:6399/0")
+        try:
+            ctx["app"].state.room_service = RoomService(
+                valkey=dead_valkey, settings=ctx["settings"]
+            )
+            async with websockets.connect(
+                f"{ws_base}/ws/rooms/NOPE99", origin=TEST_ORIGIN
+            ) as ws:
+                await ws.send(json.dumps({"type": "auth", "token": "some-token"}))
+                err = json.loads(await ws.recv())
+                assert err["error"]["code"] == "SERVICE_UNAVAILABLE"
+                with pytest.raises(ConnectionClosed) as exc_info:
+                    await ws.recv()
+                assert exc_info.value.rcvd is not None
+                assert exc_info.value.rcvd.code == 1013
+        finally:
+            await dead_valkey.aclose()

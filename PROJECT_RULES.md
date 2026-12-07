@@ -9,9 +9,9 @@ Part of a developer projects pack for students. Every component must work end to
 1. **Step 1 — Core Engine (Backend Only)** *(completed)*
    - FastAPI + WebSocket real-time quiz engine backed by Valkey 8 (`redis-py` async).
    - Room creation, player join, token auth, state machine, server-side scoring, atomic answer submission, live leaderboard, and comprehensive integration tests against real Valkey.
-2. **Step 2 — Resilience, Recovery & Hardening** *(current)*
+2. **Step 2 — Resilience, Recovery & Hardening** *(completed)*
    - Reconnection, disconnect handling, restart recovery, TTL/cleanup, rate limits, concurrency and load tests.
-3. **Step 3 — Frontend, Docker & Real-Device Testing**
+3. **Step 3 — Frontend, Docker & Real-Device Testing** *(current)*
    - Web frontend, full Docker setup, complete documentation, and real-device end-to-end testing.
 
 ---

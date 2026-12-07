@@ -1,11 +1,46 @@
 services:
   valkey:
     image: valkey/valkey:8-alpine
-    ports:
-      - "127.0.0.1:${VALKEY_PORT:-6380}:6379"
     command: ["valkey-server", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
+    networks:
+      - quizzy_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ./backend/.env
+    environment:
+      VALKEY_URL: redis://valkey:6379/0
+      VALKEY_TEST_URL: redis://valkey:6379/1
+      TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXY_CIDRS: '["${COMPOSE_SUBNET:-172.30.240.0/28}"]'
+    depends_on:
+      valkey:
+        condition: service_healthy
+    networks:
+      - quizzy_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - backend
+    networks:
+      - quizzy_net
+
+networks:
+  quizzy_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${COMPOSE_SUBNET:-172.30.240.0/28}

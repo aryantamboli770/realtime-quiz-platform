@@ -67,17 +67,32 @@ async def test_ws_auth_timeout_wrong_token_and_cross_room_token(server_factory) 
         room_a, player_a = await _create_room_with_player(http)
         room_b, _ = await _create_room_with_player(http)
 
-        # 1. Missing auth within timeout
+        # 1. Missing auth within timeout -> AUTH_TIMEOUT + close 4001
         async with websockets.connect(
             f"{ws_base}/ws/rooms/{room_a['code']}", origin=TEST_ORIGIN
         ) as ws:
             err = json.loads(await ws.recv())
             assert err["type"] == "error"
             assert err["error"]["code"] == "AUTH_TIMEOUT"
-            with pytest.raises(ConnectionClosed):
+            with pytest.raises(ConnectionClosed) as exc_info:
                 await ws.recv()
+            assert exc_info.value.rcvd is not None
+            assert exc_info.value.rcvd.code == 4001
 
-        # 2. First message not auth
+        # 2. Malformed auth JSON -> MALFORMED_MESSAGE + close 4001
+        async with websockets.connect(
+            f"{ws_base}/ws/rooms/{room_a['code']}", origin=TEST_ORIGIN
+        ) as ws:
+            await ws.send("{bad json")
+            err = json.loads(await ws.recv())
+            assert err["type"] == "error"
+            assert err["error"]["code"] == "MALFORMED_MESSAGE"
+            with pytest.raises(ConnectionClosed) as exc_info:
+                await ws.recv()
+            assert exc_info.value.rcvd is not None
+            assert exc_info.value.rcvd.code == 4001
+
+        # 3. First message not auth -> AUTH_REQUIRED + close 4001
         async with websockets.connect(
             f"{ws_base}/ws/rooms/{room_a['code']}", origin=TEST_ORIGIN
         ) as ws:
@@ -85,10 +100,12 @@ async def test_ws_auth_timeout_wrong_token_and_cross_room_token(server_factory) 
             err = json.loads(await ws.recv())
             assert err["type"] == "error"
             assert err["error"]["code"] == "AUTH_REQUIRED"
-            with pytest.raises(ConnectionClosed):
+            with pytest.raises(ConnectionClosed) as exc_info:
                 await ws.recv()
+            assert exc_info.value.rcvd is not None
+            assert exc_info.value.rcvd.code == 4001
 
-        # 3. Wrong token
+        # 4. Wrong token -> UNAUTHORIZED + close 4001
         async with websockets.connect(
             f"{ws_base}/ws/rooms/{room_a['code']}", origin=TEST_ORIGIN
         ) as ws:
@@ -96,10 +113,12 @@ async def test_ws_auth_timeout_wrong_token_and_cross_room_token(server_factory) 
             err = json.loads(await ws.recv())
             assert err["type"] == "error"
             assert err["error"]["code"] == "UNAUTHORIZED"
-            with pytest.raises(ConnectionClosed):
+            with pytest.raises(ConnectionClosed) as exc_info:
                 await ws.recv()
+            assert exc_info.value.rcvd is not None
+            assert exc_info.value.rcvd.code == 4001
 
-        # 4. Cross-room token (Room A token used on Room B)
+        # 5. Cross-room token (Room A token used on Room B) -> UNAUTHORIZED + close 4001
         for token in (room_a["host_token"], player_a["player_token"]):
             async with websockets.connect(
                 f"{ws_base}/ws/rooms/{room_b['code']}", origin=TEST_ORIGIN
@@ -108,6 +127,10 @@ async def test_ws_auth_timeout_wrong_token_and_cross_room_token(server_factory) 
                 err = json.loads(await ws.recv())
                 assert err["type"] == "error"
                 assert err["error"]["code"] == "UNAUTHORIZED"
+                with pytest.raises(ConnectionClosed) as exc_info:
+                    await ws.recv()
+                assert exc_info.value.rcvd is not None
+                assert exc_info.value.rcvd.code == 4001
 
 
 async def test_player_cannot_run_host_actions_and_malformed_messages_handled(
@@ -191,6 +214,7 @@ async def test_slow_client_does_not_block_other_clients(server_factory) -> None:
 
             send_started = asyncio.Event()
             closed_event = asyncio.Event()
+            closed_codes: list[int] = []
 
             # Inject a stuck client whose send_text hangs until cancelled by send timeout
             class StuckWebSocket:
@@ -199,6 +223,7 @@ async def test_slow_client_does_not_block_other_clients(server_factory) -> None:
                     await asyncio.Future()
 
                 async def close(self, code: int = 1000) -> None:
+                    closed_codes.append(code)
                     closed_event.set()
 
             from app.services.game_coordinator import ConnectedClient, SlidingWindowRateLimiter
@@ -223,6 +248,7 @@ async def test_slow_client_does_not_block_other_clients(server_factory) -> None:
             assert json.loads(q_msg)["type"] == "question"
             assert not closed_event.is_set()
 
-            # Once send timeout elapses, stuck client is closed and dropped from registry
+            # Once send timeout elapses, stuck client is closed with 1001 and dropped from registry
             await asyncio.wait_for(closed_event.wait(), timeout=2.0)
+            assert closed_codes == [1001]
             assert stuck_client not in coordinator._rooms.get(room["code"], set())

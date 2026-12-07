@@ -71,3 +71,28 @@ This document explains **why** key technical and security choices were made acro
   - `extract_client_ip` only honours `X-Forwarded-For` (walking right-to-left skipping trusted hops) when `TRUST_PROXY_HEADERS=true` **and** the immediate TCP peer is in `TRUSTED_PROXY_CIDRS`. Uvicorn must run with `--no-proxy-headers` (`proxy_headers=False`) so it does not rewrite `scope["client"]` before our check.
   - When Valkey is unavailable during rate-limited HTTP requests or WS registration, endpoints **fail closed** (`503 SERVICE_UNAVAILABLE` / WS `1013`).
 - **Why:** Domain separation isolates token keys from IP hashes; `--no-proxy-headers` closes Uvicorn's default localhost `X-Forwarded-For` trust bypass; failing closed prevents unthrottled room creation/joining during a Valkey outage.
+
+---
+
+## Step 3 Decisions
+
+### 15. `sessionStorage` for Tokens & Quiz Draft (vs `localStorage`)
+- **Decision:** Store room auth tokens (`quizzy:session:{code}`) and the host's in-progress quiz builder draft (`quizzy:host_draft`) in `sessionStorage`, never in URLs or logs. Keep only the non-sensitive theme preference (`light`/`dark`) in `localStorage`.
+- **Why:** `sessionStorage` survives page refreshes in the same tab so players and hosts seamlessly reconnect via `state_sync`, clears automatically when the tab/browser closes on shared classroom devices, and avoids cross-tab token replacement ping-pong (`4002`).
+- **XSS Trade-off:** Same-origin JavaScript (XSS) can read both `sessionStorage` and `localStorage`. Mitigated via React's default escaping, zero `dangerouslySetInnerHTML`, Nginx `X-Content-Type-Options: nosniff` / `X-Frame-Options: SAMEORIGIN`, and strict input validation.
+
+### 16. Definite-Error Token Clearing & Authoritative `state_sync` Guard
+- **Decision:** Clear the room's stored token **only** when close code `4004` (`ROOM_NOT_FOUND`) or `4001` preceded by `UNAUTHORIZED` / `AUTH_REQUIRED` / `MALFORMED_MESSAGE` occurs; never clear on `AUTH_TIMEOUT`, `1001`, `1006`, `1013`, or network errors. On `state_sync`, unconditionally reset `activeQuestionIndex` from the server snapshot.
+- **Why:** Transient outages or auth timeouts must not lock a player out of reconnecting with a valid token, and resetting `activeQuestionIndex` on `state_sync` prevents stale-question filtering from blocking legitimate post-reconnect frames.
+
+### 17. Nginx Proxy Overwriting `X-Forwarded-For` & Compose Subnet Isolation
+- **Decision:** Run Valkey and FastAPI unexposed on an internal Compose bridge network (`${COMPOSE_SUBNET:-172.30.240.0/28}`), publish only Nginx (`${BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:80`), and configure Nginx with `proxy_set_header X-Forwarded-For $remote_addr;` and `proxy_set_header Origin $http_origin;`.
+- **Why:** Overwriting (rather than appending to) `X-Forwarded-For` strips client-spoofed headers at the edge while trusting only the narrow `/28` Compose subnet in `TRUSTED_PROXY_CIDRS`. Passing `Origin` preserves FastAPI's WebSocket CSWSH check for localhost and LAN origins. Keeping host port `6380` in `docker-compose.dev.yml` preserves host-side `pytest` without publishing Valkey in the production-like Compose file.
+
+### 18. QR Code (`qrcode.react`) & Optional Playwright E2E
+- **Decision:** Use `qrcode.react` (`4.2.0`, ISC license) for client-side SVG QR generation and `@playwright/test` (`1.65.2`, Apache-2.0) for local multi-context E2E verification, excluded from the production Nginx image via multi-stage Docker build + `.dockerignore`.
+- **Why:** Zero GPL/AGPL dependencies, fast SVG rendering without network calls, and real 4-browser-context end-to-end coverage without bloating runtime containers.
+
+### 19. Docker Subnet Selection & Non-Overlap Verification (`172.30.240.0/28`)
+- **Decision:** Keep `COMPOSE_SUBNET=172.30.240.0/28` in root `.env.example` and `docker-compose.yml`.
+- **Verification:** Checked against `docker network inspect` on this host (`bridge`: `172.17.0.0/16`, `quiz_platform_default`: `172.19.0.0/16`, `quiz_platform_quizzy_net`: `172.30.240.0/28`, `url_shortener_default`: `172.18.0.0/16`, `url_shortener_app_net`: `172.28.10.0/28`) and sibling `../Url_shortener/.env.example` (`COMPOSE_SUBNET=172.28.10.0/28`). `172.30.240.0/28` (`172.30.240.0–172.30.240.15`) has zero overlap with any active or configured project subnet.

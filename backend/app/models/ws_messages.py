@@ -105,6 +105,15 @@ class AnswerAckMessage(BaseModel):
     accepted: Literal[True] = True
 
 
+class AnswerProgressMessage(BaseModel):
+    """Host-only live counter of accepted answers for the open question."""
+
+    type: Literal["answer_progress"] = "answer_progress"
+    question_index: int
+    answered_count: int
+    total_players: int
+
+
 class PlayerQuestionResult(BaseModel):
     player_id: str
     nickname: str
@@ -144,6 +153,7 @@ class StateSyncMessage(BaseModel):
     current_question: QuestionMessage | None = None
     correct_index: int | None = None
     has_answered: bool | None = None
+    answered_count: int = 0
     leaderboard: list[LeaderboardEntry]
 
 

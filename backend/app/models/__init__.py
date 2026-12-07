@@ -13,6 +13,7 @@ from app.models.room import (
 from app.models.ws_messages import (
     CLIENT_MESSAGE_ADAPTER,
     AnswerAckMessage,
+    AnswerProgressMessage,
     AuthMessage,
     AuthOkMessage,
     ClientMessage,
@@ -56,6 +57,7 @@ _ALL_MODELS = (
     PresenceUpdateMessage,
     QuestionMessage,
     AnswerAckMessage,
+    AnswerProgressMessage,
     PlayerQuestionResult,
     QuestionClosedMessage,
     LeaderboardEntry,
@@ -75,6 +77,7 @@ def register_models() -> None:
 
 __all__ = [
     "AnswerAckMessage",
+    "AnswerProgressMessage",
     "AuthMessage",
     "AuthOkMessage",
     "CLIENT_MESSAGE_ADAPTER",

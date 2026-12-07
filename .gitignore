@@ -18,3 +18,9 @@ backend/.env
 .DS_Store
 .vscode/
 .idea/
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/

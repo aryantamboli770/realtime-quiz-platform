@@ -13,6 +13,7 @@ from app.core.errors import AppError
 from app.models.room import RoomState
 from app.models.ws_messages import (
     AnswerAckMessage,
+    AnswerProgressMessage,
     ErrorDetail,
     ErrorMessage,
     GameFinishedMessage,
@@ -293,7 +294,7 @@ class GameCoordinator:
             raise AppError("FORBIDDEN", "Only players may submit answers.", 403)
 
         code = client.principal.room_code
-        await self.room_service.submit_answer(
+        answered_count = await self.room_service.submit_answer(
             code=code,
             player_id=client.principal.player_id,
             question_index=question_index,
@@ -301,6 +302,20 @@ class GameCoordinator:
         )
         ack = AnswerAckMessage(accepted=True)
         await self.send_json_text(client, ack.model_dump_json())
+
+        host_client = self._by_identity.get((code, "host", None))
+        if host_client is not None:
+            total_players = int(
+                await self.room_service.valkey.hlen(
+                    self.room_service.keys.room_players(code)
+                )
+            )
+            progress = AnswerProgressMessage(
+                question_index=question_index,
+                answered_count=answered_count,
+                total_players=total_players,
+            )
+            await self.send_json_text(host_client, progress.model_dump_json())
 
         await self._maybe_auto_close_if_all_answered(code, expected_q_idx=question_index)
 

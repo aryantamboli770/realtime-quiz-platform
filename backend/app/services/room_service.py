@@ -494,6 +494,16 @@ class RoomService:
                 )
             )
 
+        answered_count = 0
+        if (
+            principal.role == "host"
+            and status in (RoomState.QUESTION_OPEN, RoomState.QUESTION_CLOSED)
+            and 0 <= current_q < total_questions
+        ):
+            answered_count = int(
+                await self.valkey.hlen(self.keys.question_answers(code, current_q))
+            )
+
         leaderboard = build_leaderboard(players_dict, scores_raw, times_raw)
         return StateSyncMessage(
             room_code=code,
@@ -505,6 +515,7 @@ class RoomService:
             current_question=current_question_msg,
             correct_index=correct_index,
             has_answered=has_answered,
+            answered_count=answered_count,
             leaderboard=leaderboard,
         )
 
